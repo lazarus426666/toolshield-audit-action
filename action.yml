@@ -1,0 +1,128 @@
+name: "ToolShield Audit — free MCP/agent-rules + GitHub Actions security scan"
+description: >
+  Deterministic, zero-config security scanner for agent rule files (CLAUDE.md,
+  .cursor/rules, .github/copilot-instructions.md, etc.) and GitHub Actions
+  workflows. Checks for prompt-injection, secret leaks, and risky permissions.
+  Powered by agent-rules-lint and actions-audit npm packages.
+
+author: "ToolShield Audit contributors"
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  agent-rules-path:
+    description: >
+      Directory to scan for agent/MCP rule files (auto-discovers CLAUDE.md,
+      .cursor/rules, copilot-instructions.md, AGENTS.md, etc.).
+      Defaults to the repository root.
+    required: false
+    default: "."
+  workflows-path:
+    description: >
+      Path to the directory containing GitHub Actions workflow files.
+      Defaults to .github/workflows.
+    required: false
+    default: ".github/workflows"
+  fail-on:
+    description: >
+      Minimum severity that causes a non-zero exit code.
+      Allowed values: critical | high | none
+    required: false
+    default: "high"
+  sarif-file:
+    description: >
+      If set, both scanners write SARIF output to this base file path.
+      Produces <sarif-file>.agent.sarif and <sarif-file>.actions.sarif.
+      Leave empty to use text output.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: "ToolShield — scan agent/MCP rules + GitHub Actions workflows"
+      shell: bash
+      env:
+        TS_AGENT_PATH: ${{ inputs.agent-rules-path }}
+        TS_WORKFLOWS_PATH: ${{ inputs.workflows-path }}
+        TS_FAIL_ON: ${{ inputs.fail-on }}
+        TS_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        # ── ToolShield Audit composite scanner ──────────────────────────────
+        # Both scanners always run; exit codes are accumulated.
+        # fail-on mapping:
+        #   agent-rules-lint  accepts: note|low|medium|high|critical
+        #     none → omit --fail-on flag entirely; capture exit code but ignore it
+        #   actions-audit     accepts: low|medium|high|critical|none
+        #     none → pass --fail-on none (natively supported)
+        # ────────────────────────────────────────────────────────────────────
+        AGENT_EXIT=0
+        ACTIONS_EXIT=0
+
+        # ── 1. agent-rules-lint ─────────────────────────────────────────────
+        echo "::group::agent-rules-lint scan (agent-rules-lint@1.1.8)"
+        if [ -n "${TS_SARIF_FILE}" ]; then
+          if [ "${TS_FAIL_ON}" = "none" ]; then
+            (cd "${TS_AGENT_PATH}" && npx -y agent-rules-lint@1.1.8 \
+              --format sarif) \
+              > "${TS_SARIF_FILE}.agent.sarif" || true
+          else
+            (cd "${TS_AGENT_PATH}" && npx -y agent-rules-lint@1.1.8 \
+              --format sarif \
+              --fail-on "${TS_FAIL_ON}") \
+              > "${TS_SARIF_FILE}.agent.sarif" || AGENT_EXIT=$?
+          fi
+          echo "agent-rules-lint SARIF written to ${TS_SARIF_FILE}.agent.sarif"
+        else
+          if [ "${TS_FAIL_ON}" = "none" ]; then
+            (cd "${TS_AGENT_PATH}" && npx -y agent-rules-lint@1.1.8 \
+              --format text) || true
+          else
+            (cd "${TS_AGENT_PATH}" && npx -y agent-rules-lint@1.1.8 \
+              --format text \
+              --fail-on "${TS_FAIL_ON}") || AGENT_EXIT=$?
+          fi
+        fi
+        echo "agent-rules-lint exit code: ${AGENT_EXIT}"
+        echo "::endgroup::"
+
+        # ── 2. actions-audit ────────────────────────────────────────────────
+        echo "::group::actions-audit scan (actions-audit@1.1.6)"
+        # actions-audit natively accepts --fail-on none|low|medium|high|critical
+        if [ -n "${TS_SARIF_FILE}" ]; then
+          npx -y actions-audit@1.1.6 "${TS_WORKFLOWS_PATH}" \
+            --format sarif \
+            --fail-on "${TS_FAIL_ON}" \
+            > "${TS_SARIF_FILE}.actions.sarif" || ACTIONS_EXIT=$?
+          echo "actions-audit SARIF written to ${TS_SARIF_FILE}.actions.sarif"
+        else
+          npx -y actions-audit@1.1.6 "${TS_WORKFLOWS_PATH}" \
+            --format text \
+            --fail-on "${TS_FAIL_ON}" || ACTIONS_EXIT=$?
+        fi
+        echo "actions-audit exit code: ${ACTIONS_EXIT}"
+        echo "::endgroup::"
+
+        # ── 3. Final exit decision ──────────────────────────────────────────
+        echo "Summary: agent-rules-lint=${AGENT_EXIT}  actions-audit=${ACTIONS_EXIT}  fail-on=${TS_FAIL_ON}"
+        if [ "${TS_FAIL_ON}" = "none" ]; then
+          echo "fail-on=none → exit 0 regardless of findings"
+          exit 0
+        fi
+        if [ "${AGENT_EXIT}" -ne 0 ] || [ "${ACTIONS_EXIT}" -ne 0 ]; then
+          echo "One or more scanners found issues at or above '${TS_FAIL_ON}' severity → exit 1"
+          exit 1
+        fi
+        exit 0
+
+    - name: "ToolShield — upload SARIF artifacts"
+      if: always() && inputs.sarif-file != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: toolshield-sarif
+        path: |
+          ${{ inputs.sarif-file }}.agent.sarif
+          ${{ inputs.sarif-file }}.actions.sarif
+        if-no-files-found: warn
